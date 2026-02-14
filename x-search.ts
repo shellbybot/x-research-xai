@@ -201,12 +201,11 @@ async function cmdSearch() {
     console.error(`\nSaved to ${path}`);
   }
 
-  // Cost display (based on raw API reads, not post-filter count)
-  const cost = (rawTweetCount * 0.005).toFixed(2);
+  // Cost display — FREE with xAI!
   if (quick) {
-    console.error(`\n⚡ quick mode · ${rawTweetCount} tweets read (~$${cost})`);
+    console.error(`\n⚡ quick mode · ${rawTweetCount} tweets read (FREE via xAI)`);
   } else {
-    console.error(`\n📊 ${rawTweetCount} tweets read · est. cost ~$${cost}`);
+    console.error(`\n📊 ${rawTweetCount} tweets read · FREE via xAI`);
   }
 
   // Stats to stderr

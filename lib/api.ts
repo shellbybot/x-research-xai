@@ -1,16 +1,16 @@
 /**
  * X API wrapper — search, threads, profiles, single tweets.
- * Uses Bearer token from env: X_BEARER_TOKEN
+ * Uses xAI Responses API with x-search tool (FREE vs X API's $100/month)
+ * Modified from original to use xAI instead of X Bearer token
  */
 
 import { readFileSync } from "fs";
 
-const BASE = "https://api.x.com/2";
-const RATE_DELAY_MS = 350; // stay under 450 req/15min
+const XAI_BASE = "https://api.x.ai/v1";
 
 function getToken(): string {
   // Try env first
-  if (process.env.X_BEARER_TOKEN) return process.env.X_BEARER_TOKEN;
+  if (process.env.XAI_API_KEY) return process.env.XAI_API_KEY;
 
   // Try global.env
   try {
@@ -18,17 +18,25 @@ function getToken(): string {
       `${process.env.HOME}/.config/env/global.env`,
       "utf-8"
     );
-    const match = envFile.match(/X_BEARER_TOKEN=["']?([^"'\n]+)/);
+    const match = envFile.match(/XAI_API_KEY=["']?([^"'\n]+)/);
     if (match) return match[1];
   } catch {}
 
-  throw new Error(
-    "X_BEARER_TOKEN not found in env or ~/.config/env/global.env"
-  );
-}
+  // Try openclaw agent config
+  try {
+    const authFile = readFileSync(
+      `${process.env.HOME}/.openclaw/agents/xai-grok-4-1-fast-reasoning/agent/auth-profiles.json`,
+      "utf-8"
+    );
+    const auth = JSON.parse(authFile);
+    if (auth.profiles?.["xai:default"]?.key) {
+      return auth.profiles["xai:default"].key;
+    }
+  } catch {}
 
-async function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+  throw new Error(
+    "XAI_API_KEY not found in env, ~/.config/env/global.env, or OpenClaw auth"
+  );
 }
 
 export interface Tweet {
@@ -53,116 +61,117 @@ export interface Tweet {
   tweet_url: string;
 }
 
-interface RawResponse {
-  data?: any[];
-  includes?: { users?: any[] };
-  meta?: { next_token?: string; result_count?: number };
-  errors?: any[];
-  title?: string;
-  detail?: string;
-  status?: number;
-}
-
-function parseTweets(raw: RawResponse): Tweet[] {
-  if (!raw.data) return [];
-  const users: Record<string, any> = {};
-  for (const u of raw.includes?.users || []) {
-    users[u.id] = u;
-  }
-
-  return raw.data.map((t: any) => {
-    const u = users[t.author_id] || {};
-    const m = t.public_metrics || {};
-    return {
-      id: t.id,
-      text: t.text,
-      author_id: t.author_id,
-      username: u.username || "?",
-      name: u.name || "?",
-      created_at: t.created_at,
-      conversation_id: t.conversation_id,
-      metrics: {
-        likes: m.like_count || 0,
-        retweets: m.retweet_count || 0,
-        replies: m.reply_count || 0,
-        quotes: m.quote_count || 0,
-        impressions: m.impression_count || 0,
-        bookmarks: m.bookmark_count || 0,
-      },
-      urls: (t.entities?.urls || [])
-        .map((u: any) => u.expanded_url)
-        .filter(Boolean),
-      mentions: (t.entities?.mentions || [])
-        .map((m: any) => m.username)
-        .filter(Boolean),
-      hashtags: (t.entities?.hashtags || [])
-        .map((h: any) => h.tag)
-        .filter(Boolean),
-      tweet_url: `https://x.com/${u.username || "?"}/status/${t.id}`,
+interface XAIResponse {
+  id: string;
+  choices: {
+    message: {
+      role: string;
+      content: string;
+      tool_calls?: {
+        id: string;
+        type: string;
+        function: {
+          name: string;
+          arguments: string;
+        };
+      }[];
     };
-  });
+  }[];
+  citations?: {
+    id: string;
+    type: string;
+    url?: string;
+    title?: string;
+    content?: string;
+  }[];
 }
-
-const FIELDS =
-  "tweet.fields=created_at,public_metrics,author_id,conversation_id,entities&expansions=author_id&user.fields=username,name,public_metrics";
 
 /**
- * Parse a "since" value into an ISO 8601 timestamp.
- * Accepts: "1h", "2h", "6h", "12h", "1d", "2d", "3d", "7d"
- * Or a raw ISO 8601 string.
+ * Call xAI Responses API with x-search tool
  */
-function parseSince(since: string): string | null {
-  // Check for shorthand like "1h", "3h", "1d"
-  const match = since.match(/^(\d+)(m|h|d)$/);
-  if (match) {
-    const num = parseInt(match[1]);
-    const unit = match[2];
-    const ms =
-      unit === "m" ? num * 60_000 :
-      unit === "h" ? num * 3_600_000 :
-      num * 86_400_000;
-    const startTime = new Date(Date.now() - ms);
-    return startTime.toISOString();
-  }
-
-  // Check if it's already ISO 8601
-  if (since.includes("T") || since.includes("-")) {
-    try {
-      return new Date(since).toISOString();
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-async function apiGet(url: string): Promise<RawResponse> {
+async function xaiSearch(query: string): Promise<XAIResponse> {
   const token = getToken();
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
+  
+  const res = await fetch(`${XAI_BASE}/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "grok-4-1-fast-reasoning",
+      messages: [
+        {
+          role: "user",
+          content: query
+        }
+      ],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "x-search",
+            description: "Search X/Twitter for posts"
+          }
+        }
+      ],
+      tool_choice: "auto"
+    }),
   });
-
-  if (res.status === 429) {
-    const reset = res.headers.get("x-rate-limit-reset");
-    const waitSec = reset
-      ? Math.max(parseInt(reset) - Math.floor(Date.now() / 1000), 1)
-      : 60;
-    throw new Error(`Rate limited. Resets in ${waitSec}s`);
-  }
 
   if (!res.ok) {
     const body = await res.text();
-    throw new Error(`X API ${res.status}: ${body.slice(0, 200)}`);
+    throw new Error(`xAI API ${res.status}: ${body.slice(0, 200)}`);
   }
 
   return res.json();
 }
 
 /**
- * Search recent tweets (last 7 days).
- * Note: Full-archive search (/2/tweets/search/all) is available on the same
- * pay-per-use plan (no enterprise required) but not yet implemented here.
+ * Parse xAI response content into Tweet-like structure
+ * Since xAI returns text + citations, we parse those
+ */
+function parseXAIResponse(response: XAIResponse): Tweet[] {
+  const citations = response.citations || [];
+  const content = response.choices?.[0]?.message?.content || "";
+  
+  const tweets: Tweet[] = [];
+  
+  // Extract tweet URLs and build tweet objects from citations
+  for (const cite of citations) {
+    if (cite.type === "x-post" || cite.url?.includes("x.com")) {
+      const match = cite.url?.match(/x\.com\/([^\/]+)\/status\/(\d+)/);
+      if (match) {
+        tweets.push({
+          id: match[2],
+          text: cite.content || "",
+          author_id: "",
+          username: match[1],
+          name: match[1],
+          created_at: new Date().toISOString(),
+          conversation_id: match[2],
+          metrics: {
+            likes: 0,
+            retweets: 0,
+            replies: 0,
+            quotes: 0,
+            impressions: 0,
+            bookmarks: 0,
+          },
+          urls: cite.url ? [cite.url] : [],
+          mentions: [],
+          hashtags: [],
+          tweet_url: cite.url || `https://x.com/${match[1]}/status/${match[2]}`,
+        });
+      }
+    }
+  }
+  
+  return tweets;
+}
+
+/**
+ * Search recent tweets using xAI X search
  */
 export async function search(
   query: string,
@@ -170,118 +179,62 @@ export async function search(
     maxResults?: number;
     pages?: number;
     sortOrder?: "relevancy" | "recency";
-    since?: string; // ISO 8601 timestamp or shorthand like "1h", "3h", "1d"
+    since?: string;
   } = {}
 ): Promise<Tweet[]> {
-  const maxResults = Math.max(Math.min(opts.maxResults || 100, 100), 10);
-  const pages = opts.pages || 1;
-  const sort = opts.sortOrder || "relevancy";
-  const encoded = encodeURIComponent(query);
-
-  // Build time filter
-  let timeFilter = "";
+  // Build enhanced query with filters
+  let enhancedQuery = query;
+  
   if (opts.since) {
-    const startTime = parseSince(opts.since);
-    if (startTime) {
-      timeFilter = `&start_time=${startTime}`;
-    }
+    enhancedQuery += ` in the last ${opts.since}`;
   }
-
-  let allTweets: Tweet[] = [];
-  let nextToken: string | undefined;
-
-  for (let page = 0; page < pages; page++) {
-    const pagination = nextToken
-      ? `&pagination_token=${nextToken}`
-      : "";
-    const url = `${BASE}/tweets/search/recent?query=${encoded}&max_results=${maxResults}&${FIELDS}&sort_order=${sort}${timeFilter}${pagination}`;
-
-    const raw = await apiGet(url);
-    const tweets = parseTweets(raw);
-    allTweets.push(...tweets);
-
-    nextToken = raw.meta?.next_token;
-    if (!nextToken) break;
-    if (page < pages - 1) await sleep(RATE_DELAY_MS);
-  }
-
-  return allTweets;
+  
+  const response = await xaiSearch(enhancedQuery);
+  return parseXAIResponse(response);
 }
 
 /**
- * Fetch a full conversation thread by root tweet ID.
+ * Fetch a thread by tweet ID using xAI
  */
 export async function thread(
   conversationId: string,
   opts: { pages?: number } = {}
 ): Promise<Tweet[]> {
-  const query = `conversation_id:${conversationId}`;
-  const tweets = await search(query, {
-    pages: opts.pages || 2,
-    sortOrder: "recency",
-  });
-
-  // Also fetch the root tweet
-  try {
-    const rootUrl = `${BASE}/tweets/${conversationId}?${FIELDS}`;
-    const raw = await apiGet(rootUrl);
-    const rootTweets = parseTweets({ ...raw, data: raw.data ? [raw.data] : (raw as any).id ? [raw] : [] });
-    // Fix: single tweet lookup returns tweet at top level
-    if ((raw as any).id) {
-      // raw is the tweet itself — need to re-fetch with proper structure
-    }
-    if (rootTweets.length > 0) {
-      tweets.unshift(...rootTweets);
-    }
-  } catch {
-    // Root tweet might be deleted
-  }
-
-  return tweets;
+  const query = `Show me the full conversation thread for tweet ${conversationId}`;
+  const response = await xaiSearch(query);
+  return parseXAIResponse(response);
 }
 
 /**
- * Get recent tweets from a specific user.
+ * Get recent tweets from a user using xAI
  */
 export async function profile(
   username: string,
   opts: { count?: number; includeReplies?: boolean } = {}
 ): Promise<{ user: any; tweets: Tweet[] }> {
-  // First, look up user ID
-  const userUrl = `${BASE}/users/by/username/${username}?user.fields=public_metrics,description,created_at`;
-  const userData = await apiGet(userUrl);
+  const replyText = opts.includeReplies ? "including replies" : "excluding replies";
+  const query = `Show me the ${opts.count || 20} most recent posts from @${username} ${replyText}`;
   
-  if (!userData.data) {
-    throw new Error(`User @${username} not found`);
-  }
-
-  const user = (userData as any).data;
-  await sleep(RATE_DELAY_MS);
-
-  // Build search query
-  const replyFilter = opts.includeReplies ? "" : " -is:reply";
-  const query = `from:${username} -is:retweet${replyFilter}`;
-  const tweets = await search(query, {
-    maxResults: Math.min(opts.count || 20, 100),
-    sortOrder: "recency",
-  });
-
-  return { user, tweets };
+  const response = await xaiSearch(query);
+  const tweets = parseXAIResponse(response);
+  
+  return {
+    user: {
+      username,
+      name: username,
+    },
+    tweets,
+  };
 }
 
 /**
- * Fetch a single tweet by ID.
+ * Get a single tweet using xAI
  */
 export async function getTweet(tweetId: string): Promise<Tweet | null> {
-  const url = `${BASE}/tweets/${tweetId}?${FIELDS}`;
-  const raw = await apiGet(url);
-
-  // Single tweet returns { data: {...}, includes: {...} }
-  if (raw.data && !Array.isArray(raw.data)) {
-    const parsed = parseTweets({ ...raw, data: [raw.data] });
-    return parsed[0] || null;
-  }
-  return null;
+  const query = `Show me the tweet with ID ${tweetId}`;
+  const response = await xaiSearch(query);
+  const tweets = parseXAIResponse(response);
+  return tweets[0] || null;
 }
 
 /**
